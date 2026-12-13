@@ -1,22 +1,25 @@
-<addon id="plugin.video.kviff.tv" name="KVIFF.TV" provider-name="robskorpil" version="0.0.2">
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="plugin.video.kviff.tv" name="KVIFF.TV" provider-name="robskorpil, Patrik" version="0.1.0">
 	<requires>
-		<import addon="xbmc.python" version="3.0.0" />
-		<import addon="script.module.requests" version="2.22.0" />
-		<import addon="script.module.routing" version="0.2.3" />
-		<import addon="script.module.inputstreamhelper" version="0.3.3" />
-		<import addon="script.module.qrcode" version="5.2" />
-		<import addon="script.module.beautifulsoup4" version="4.6.2" />
+		<import addon="xbmc.python" version="3.0.1"/>
+		<import addon="script.module.requests" version="2.22.0"/>
+		<import addon="script.module.routing" version="0.2.3"/>
+		<import addon="script.module.inputstreamhelper" version="0.5.0"/>
+		<import addon="script.module.qrcode" version="5.2" optional="true"/>
+		<import addon="inputstream.adaptive" version="21.0.0"/>
 	</requires>
 	<extension point="xbmc.python.pluginsource" library="main.py">
 		<provides>video</provides>
 	</extension>
 	<extension point="xbmc.addon.metadata">
-		<summary lang="en_GB">KVIFF.TV</summary>
 		<summary lang="cs_CZ">KVIFF.TV</summary>
-		<description lang="en_GB">Doplněk pro streamovací službu KVIFF.TV</description>
-		<description lang="cs_CZ">Doplněk pro streamovací službu KVIFF.TV</description>
+		<summary lang="en_GB">KVIFF.TV</summary>
+		<description lang="cs_CZ">Neoficiální doplněk pro streamovací službu KVIFF.TV. Vyžaduje předplatné. Přihlášení probíhá kódem přes kviff.tv/pair.</description>
+		<description lang="en_GB">Unofficial add-on for the KVIFF.TV streaming service. Requires a subscription. Log in with a code at kviff.tv/pair.</description>
 		<platform>all</platform>
-		<news>První verze pluginu pro Kodi 19</news>
+		<license>CC BY-NC-SA 4.0</license>
+		<source>https://github.com/RobertSkorpil/plugin.video.kviff.tv</source>
+		<news>0.1.0: Přepsáno pro novou platformu KVIFF.TV (Tivio) a Kodi 21. Přihlášení kódem přes kviff.tv/pair, katalog z webu kviff.tv, přehrávání přes inputstream.adaptive včetně Widevine.</news>
 		<assets>
 			<icon>resources/icon.png</icon>
 		</assets>

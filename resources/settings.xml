@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <settings>
-    <category id="default" label="31001">
-		<setting label="Účet KVIFF.TV" type="lsep"/>
-		<setting id="token" type="text" label="Access token" default="" visible="false"/>
+	<category label="KVIFF.TV">
+		<setting id="debug" type="bool" label="Podrobný log (pro hledání chyb)" default="false"/>
+		<setting id="id_token" type="text" label="id_token" default="" visible="false"/>
+		<setting id="refresh_token" type="text" label="refresh_token" default="" visible="false"/>
+		<setting id="expires_at" type="text" label="expires_at" default="" visible="false"/>
+		<setting id="uid" type="text" label="uid" default="" visible="false"/>
+		<setting id="anonymous" type="text" label="anonymous" default="" visible="false"/>
+		<setting id="tenant_id" type="text" label="tenant_id" default="" visible="false"/>
 	</category>
 </settings>
