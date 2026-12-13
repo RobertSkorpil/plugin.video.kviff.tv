@@ -119,7 +119,7 @@ def tile_item(tile):
     image = tile.get('image')
     plot = strip_html(tile.get('description'))
     if href.startswith('/videos/'):
-        return video_item(title, video_id_from_tile(tile), href.split('/', 2)[2], image, plot)
+        return video_item(title, video_id_from_tile(tile), href.split('/', 2)[2], image, plot, tile.get('year'))
     if href.startswith('/tags/'):
         return folder(title, plugin.url_for(tag, href.split('/')[2]), image, plot)
     if href.startswith('/screens/'):
@@ -128,6 +128,21 @@ def tile_item(tile):
         return folder(title, plugin.url_for(page_tiles, path=href), image, plot)
     debug('Neznámý typ dlaždice: %s' % href)
     return None
+
+
+def tile_items(tiles):
+    """Položky z dlaždic; chybějící popis a rok videí doplní z Firestore (web je v některých řádcích neposílá)."""
+    missing = {}
+    for t in tiles:
+        if (t.get('href') or '').startswith('/videos/') and not t.get('description'):
+            vid = video_id_from_tile(t)
+            if vid:
+                missing[vid] = t
+    if missing:
+        for vid, info in api.videos_info(list(missing)).items():
+            missing[vid]['description'] = tr(info.get('description'))
+            missing[vid]['year'] = info.get('year')
+    return [tile_item(t) for t in tiles]
 
 
 def add_items(items, content='movies'):
@@ -176,7 +191,7 @@ def screen():
             and r.get('itemComponent') not in SKIP_COMPONENTS and (r.get('title') or r.get('name'))]
     if len(rows) <= 1:
         tiles = rows[0]['tiles'] if rows else [t for r in ps.get('rows', []) for t in r.get('tiles', [])]
-        return add_items([tile_item(t) for t in tiles])
+        return add_items(tile_items(tiles))
     items = [folder(r.get('title') or r.get('name'),
                     plugin.url_for(row, path=path, row_id=r['id'])) for r in rows]
     add_items(items, content='files')
@@ -191,7 +206,7 @@ def row():
     except Exception as e:
         return fail_dir(e)
     tiles = next((r.get('tiles', []) for r in ps.get('rows', []) if r.get('id') == row_id), [])
-    add_items([tile_item(t) for t in tiles])
+    add_items(tile_items(tiles))
 
 
 @plugin.route('/page')
@@ -203,7 +218,7 @@ def page_tiles():
         return fail_dir(e)
     ent = data.get('publicEntity') or data.get('publicScreen') or {}
     tiles = ent.get('tiles') or [t for r in ent.get('rows', []) for t in r.get('tiles', [])]
-    add_items([tile_item(t) for t in tiles])
+    add_items(tile_items(tiles))
 
 
 @plugin.route('/tag/<tag_id>')
@@ -222,7 +237,7 @@ def tag(tag_id):
         ent = api.page('/tags/' + tag_id).get('publicEntity') or {}
     except Exception as e:
         return fail_dir(e)
-    add_items([tile_item(t) for t in ent.get('tiles', [])])
+    add_items(tile_items(ent.get('tiles', [])))
 
 
 @plugin.route('/login')

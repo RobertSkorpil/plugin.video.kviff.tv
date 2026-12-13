@@ -263,6 +263,20 @@ class KviffApi(object):
         props = json.loads(m.group(1)).get('props', {}).get('pageProps', {})
         return props.get('serverProps', props)
 
+    def videos_info(self, video_ids, fields=('description', 'year')):
+        """Vybraná pole videí podle ID jedním dotazem (bez přihlášení). Při chybě vrací prázdný dict."""
+        if not video_ids:
+            return {}
+        try:
+            rows = self._req('POST', FIRESTORE + ':batchGet', 'Údaje o videích', params={'key': API_KEY},
+                             json={'documents': [DOC_PREFIX + 'videos/' + vid for vid in video_ids],
+                                   'mask': {'fieldPaths': list(fields)}})
+        except ApiError as e:
+            self.log('Načtení údajů o videích selhalo: %s' % e)
+            return {}
+        docs = (fs_doc(r['found']) for r in rows if 'found' in r)
+        return {d['_path'].rsplit('/', 1)[-1]: d for d in docs}
+
     def tag_videos(self, tag_id, limit=300):
         """Všechna publikovaná videa daného štítku (vyžaduje přihlášení). Při chybě vrací None."""
         try:
