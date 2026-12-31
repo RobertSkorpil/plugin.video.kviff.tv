@@ -3,7 +3,7 @@ import os
 import re
 import time
 import traceback
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 import routing
 import xbmc
@@ -12,7 +12,9 @@ import xbmcgui
 import xbmcplugin
 import xbmcvfs
 
-from kviff_api import KviffApi, ApiError, NotLoggedIn, PAIR_URL, INVITE_LIFETIME
+from kviff_api import KviffApi, ApiError, NotLoggedIn, PaymentRequired, PAIR_URL, INVITE_LIFETIME
+from playback import announce
+from store import SettingsStore
 
 addon = xbmcaddon.Addon()
 ADDON_ID = addon.getAddonInfo('id')
@@ -21,9 +23,15 @@ ICON = addon.getAddonInfo('icon')
 MEDIA = os.path.join(xbmcvfs.translatePath(addon.getAddonInfo('path')), 'resources', 'media')
 plugin = routing.Plugin()
 
-SKIP_COMPONENTS = ('BANNER', 'HERO_BANNER', 'BACKGROUND_BLUR')
-DEFAULT_MENU = [('Filmy', '/screens/filmy'), ('Kolekce', '/screens/kolekce'),
-                ('Děti', '/screens/deti'), ('Videa', '/screens/videa')]
+# Obrazovky a řada žánrů ve Firestore; menu se použije, když se nepodaří načíst aktuální
+DEFAULT_MENU = [
+    {'id': 'HE1znP9jIej3f07IOtu2', 'path': 'home', 'name': 'Domů', 'kids': False, 'adults': True},
+    {'id': '3il3aXxjEG7ChiXr9ZE4', 'path': 'filmy', 'name': 'Filmy', 'kids': False, 'adults': True},
+    {'id': 'kfmhehpkhPZ8K4M7mYIc', 'path': 'kolekce', 'name': 'Kolekce', 'kids': False, 'adults': True},
+    {'id': 'Z8I8YiopsxOGteK4PVhp', 'path': 'deti', 'name': 'Děti', 'kids': True, 'adults': True},
+    {'id': 'auDGBUTh1K5rNyUZmapM', 'path': 'videa', 'name': 'Videa', 'kids': False, 'adults': True},
+]
+GENRES_ROW = 'I74n5R9Tqzi8yEpLe8id'
 
 
 def log(msg, level=xbmc.LOGINFO):
@@ -33,14 +41,6 @@ def log(msg, level=xbmc.LOGINFO):
 def debug(msg):
     if addon.getSettingBool('debug'):
         log(msg)
-
-
-class SettingsStore(object):
-    def get(self, key):
-        return addon.getSetting(key)
-
-    def set(self, key, value):
-        addon.setSetting(key, value or '')
 
 
 api = KviffApi(SettingsStore(), log=debug)
@@ -69,13 +69,6 @@ def tr(value):
     return value or ''
 
 
-def video_id_from_tile(tile):
-    if tile.get('startupVideoId'):
-        return tile['startupVideoId']
-    m = re.search(r'/videos/([A-Za-z0-9]{20})/', tile.get('image') or '')
-    return m.group(1) if m else None
-
-
 # ------------------------------------------------------------------ položky --
 
 def folder(label, url, image=None, plot=''):
@@ -89,8 +82,14 @@ def folder(label, url, image=None, plot=''):
     return (url, li, True)
 
 
-def video_item(title, video_id=None, slug=None, image=None, plot='', year=None, duration=None):
-    li = xbmcgui.ListItem(title)
+def video_item(title, video_id, image=None, plot='', year=None, watch=None, paid=None):
+    """paid: None u videí bez doplatku, jinak zda je doplatek zaplacený."""
+    label = title
+    if paid is not None:
+        note = 'zaplaceno' if paid else 'doplatek'
+        label = '%s [COLOR gold](%s)[/COLOR]' % (title, note)
+        plot = '[B]%s[/B]\n%s' % ('Zaplaceno' if paid else 'Mimo předplatné, vyžaduje doplatek na kviff.tv', plot)
+    li = xbmcgui.ListItem(label)
     li.setProperty('IsPlayable', 'true')
     if image:
         li.setArt({'thumb': image, 'poster': image, 'fanart': image, 'landscape': image})
@@ -104,45 +103,41 @@ def video_item(title, video_id=None, slug=None, image=None, plot='', year=None, 
             tag.setYear(int(year))
         except (TypeError, ValueError):
             pass
-    if duration:
-        tag.setDuration(int(duration))
-    if video_id:
-        url = plugin.url_for(play, video_id)
-    else:
-        url = plugin.url_for(play_slug, slug=slug)
-    return (url, li, False)
+    if watch and watch['watched']:
+        tag.setPlaycount(1)
+    elif watch:
+        tag.setResumePoint(watch['position'], watch['duration'])
+    return (plugin.url_for(play, video_id), li, False)
 
 
-def tile_item(tile):
-    href = tile.get('href') or ''
-    title = tile.get('title') or ''
-    image = tile.get('image')
-    plot = strip_html(tile.get('description'))
-    if href.startswith('/videos/'):
-        return video_item(title, video_id_from_tile(tile), href.split('/', 2)[2], image, plot, tile.get('year'))
-    if href.startswith('/tags/'):
-        return folder(title, plugin.url_for(tag, href.split('/')[2]), image, plot)
-    if href.startswith('/screens/'):
-        return folder(title, plugin.url_for(screen, path=href), image, plot)
-    if href.startswith('/series/'):
-        return folder(title, plugin.url_for(page_tiles, path=href), image, plot)
-    debug('Neznámý typ dlaždice: %s' % href)
-    return None
+def cover(doc, kind):
+    scales = (doc.get('assets') or {}).get(kind) or {}
+    return (scales.get('@2') or scales.get('@1') or {}).get('background')
 
 
-def tile_items(tiles):
-    """Položky z dlaždic; chybějící popis a rok videí doplní z Firestore (web je v některých řádcích neposílá)."""
-    missing = {}
-    for t in tiles:
-        if (t.get('href') or '').startswith('/videos/') and not t.get('description'):
-            vid = video_id_from_tile(t)
-            if vid:
-                missing[vid] = t
-    if missing:
-        for vid, info in api.videos_info(list(missing)).items():
-            missing[vid]['description'] = tr(info.get('description'))
-            missing[vid]['year'] = info.get('year')
-    return [tile_item(t) for t in tiles]
+def doc_item(doc, history, extra_paid):
+    """Položka z dokumentu Firestore: video, nebo složka štítku (kolekce, seriál, žánr)."""
+    path = doc['_path']
+    title = tr(doc.get('name'))
+    plot = strip_html(tr(doc.get('description')))
+    if path.startswith('videos/'):
+        return video_item(title, path.split('/')[1], cover(doc, 'cover'), plot, doc.get('year'),
+                          history.get(path), extra_paid.get(path))
+    return folder(title, plugin.url_for(tag, ref=path), cover(doc, 'tag_landscape_cover'), plot)
+
+
+def doc_items(docs):
+    history, extra_paid = {}, {}
+    if any(d['_path'].startswith('videos/') for d in docs):
+        try:
+            history = api.watch_history()
+        except Exception as e:
+            log('Historii se nepodařilo načíst: %s' % e, xbmc.LOGWARNING)
+        try:
+            extra_paid = api.extra_paid()
+        except Exception as e:
+            log('Filmy s doplatkem se nepodařilo načíst: %s' % e, xbmc.LOGWARNING)
+    return [doc_item(d, history, extra_paid) for d in docs]
 
 
 def add_items(items, content='movies'):
@@ -164,85 +159,74 @@ def root():
     items = []
     if not api.is_logged_in():
         items.append(folder('[B]Přihlásit se[/B]', plugin.url_for(login)))
-    items.append(folder('Domů', plugin.url_for(screen, path='/')))
-    menu = DEFAULT_MENU
     try:
-        nav = (api.page('/').get('publicScreen') or {}).get('navigation') or []
-        nav = [(n['title'], n['href']) for n in nav if n.get('href', '').startswith('/screens/')
-               and n['href'] != '/screens/info']
-        menu = nav or DEFAULT_MENU
+        menu = api.menu() or DEFAULT_MENU
     except Exception as e:
-        log('Menu z webu se nepodařilo načíst: %s' % e, xbmc.LOGWARNING)
-    for title, href in menu:
-        items.append(folder(title, plugin.url_for(screen, path=href)))
+        log('Menu se nepodařilo načíst: %s' % e, xbmc.LOGWARNING)
+        menu = DEFAULT_MENU
+    audience = 'kids' if api.is_kids_profile() else 'adults'
+    for s in menu:
+        if not s[audience] or s['path'] == 'info':
+            continue
+        title = 'Domů' if s['path'] == 'home' else tr(s['name'])
+        route = films if s['path'] == 'filmy' else screen
+        items.append(folder(title, plugin.url_for(route, s['id'])))
     if api.is_logged_in():
+        name = api.store.get('profile_name')
+        items.append(folder('Kdo se dívá: %s' % name if name else 'Kdo se dívá?', plugin.url_for(profile)))
         items.append(folder('Odhlásit se', plugin.url_for(logout)))
     add_items(items, content='files')
 
 
-@plugin.route('/screen')
-def screen():
-    path = plugin.args.get('path', ['/'])[0]
+@plugin.route('/films/<screen_id>')
+def films(screen_id):
     try:
-        ps = api.page(path).get('publicScreen') or {}
+        items = [folder(tr(r.get('name')), plugin.url_for(row, r['_path'].rsplit('/', 1)[-1]))
+                 for r in api.screen_rows(screen_id)]
+        items += doc_items(api.row_items(GENRES_ROW))
     except Exception as e:
         return fail_dir(e)
-    rows = [r for r in ps.get('rows', []) if r.get('tiles')
-            and r.get('itemComponent') not in SKIP_COMPONENTS and (r.get('title') or r.get('name'))]
-    if len(rows) <= 1:
-        tiles = rows[0]['tiles'] if rows else [t for r in ps.get('rows', []) for t in r.get('tiles', [])]
-        return add_items(tile_items(tiles))
-    items = [folder(r.get('title') or r.get('name'),
-                    plugin.url_for(row, path=path, row_id=r['id'])) for r in rows]
     add_items(items, content='files')
 
 
-@plugin.route('/row')
-def row():
-    path = plugin.args['path'][0]
-    row_id = plugin.args['row_id'][0]
+@plugin.route('/screen/<screen_id>')
+def screen(screen_id):
     try:
-        ps = api.page(path).get('publicScreen') or {}
+        rows = api.screen_rows(screen_id)
     except Exception as e:
         return fail_dir(e)
-    tiles = next((r.get('tiles', []) for r in ps.get('rows', []) if r.get('id') == row_id), [])
-    add_items(tile_items(tiles))
+    add_items([folder(tr(r.get('name')), plugin.url_for(row, r['_path'].rsplit('/', 1)[-1])) for r in rows],
+              content='files')
 
 
-@plugin.route('/page')
-def page_tiles():
-    path = plugin.args['path'][0]
+@plugin.route('/row/<row_id>')
+def row(row_id):
     try:
-        data = api.page(path)
+        docs = api.row_items(row_id)
     except Exception as e:
         return fail_dir(e)
-    ent = data.get('publicEntity') or data.get('publicScreen') or {}
-    tiles = ent.get('tiles') or [t for r in ent.get('rows', []) for t in r.get('tiles', [])]
-    add_items(tile_items(tiles))
+    add_items(doc_items(docs))
 
 
-@plugin.route('/tag/<tag_id>')
-def tag(tag_id):
-    videos = api.tag_videos(tag_id) if api.is_logged_in() else None
-    if videos:
-        items = []
-        for v in videos:
-            vid = v['_path'].rsplit('/', 1)[-1]
-            title = tr(v.get('name')) or vid
-            items.append(video_item(title, vid, image='https://assets.tivio.studio/videos/%s/cover?scale=@1' % vid,
-                                    plot=strip_html(tr(v.get('description')))))
-        items.sort(key=lambda i: i[1].getLabel())
-        return add_items(items)
+@plugin.route('/tag')
+def tag():
     try:
-        ent = api.page('/tags/' + tag_id).get('publicEntity') or {}
+        docs = api.tag_videos(plugin.args['ref'][0])
     except Exception as e:
         return fail_dir(e)
-    add_items(tile_items(ent.get('tiles', [])))
+    add_items(doc_items(docs))
 
 
 @plugin.route('/login')
 def login():
     do_login()
+    xbmcplugin.endOfDirectory(plugin.handle, succeeded=False)
+    xbmc.executebuiltin('Container.Update(%s,replace)' % plugin.url_for(root))
+
+
+@plugin.route('/profile')
+def profile():
+    choose_profile()
     xbmcplugin.endOfDirectory(plugin.handle, succeeded=False)
     xbmc.executebuiltin('Container.Update(%s,replace)' % plugin.url_for(root))
 
@@ -265,6 +249,10 @@ def play(video_id):
     except NotLoggedIn as e:
         notify(str(e))
         return xbmcplugin.setResolvedUrl(plugin.handle, False, xbmcgui.ListItem())
+    except PaymentRequired:
+        xbmcgui.Dialog().ok('KVIFF.TV', 'Tento film je potřeba zaplatit.\n\n'
+                                        'Proveďte platbu na počítači na webu kviff.tv a potom film spusťte znovu.')
+        return xbmcplugin.setResolvedUrl(plugin.handle, False, xbmcgui.ListItem())
     except ApiError as e:
         report(e, 'Video se nepodařilo spustit')
         return xbmcplugin.setResolvedUrl(plugin.handle, False, xbmcgui.ListItem())
@@ -273,21 +261,10 @@ def play(video_id):
     if not url:
         report(ApiError('Server nevrátil adresu streamu', body=src), 'Video se nepodařilo spustit')
         return xbmcplugin.setResolvedUrl(plugin.handle, False, xbmcgui.ListItem())
+    profile_id = api.store.get('profile_id')
+    if profile_id:
+        announce(url, video_id, profile_id)
     xbmcplugin.setResolvedUrl(plugin.handle, True, build_play_item(url, src.get('drm')))
-
-
-@plugin.route('/play_slug')
-def play_slug():
-    slug = plugin.args['slug'][0]
-    try:
-        vid = (api.page('/videos/' + quote(slug)).get('publicVideo') or {}).get('id')
-    except Exception as e:
-        vid = None
-        log('Nepodařilo se zjistit ID videa %s: %s' % (slug, e), xbmc.LOGERROR)
-    if not vid:
-        notify('Video nenalezeno')
-        return xbmcplugin.setResolvedUrl(plugin.handle, False, xbmcgui.ListItem())
-    play(vid)
 
 
 def build_play_item(url, drm):
@@ -364,6 +341,24 @@ def make_qr(url):
         return None
 
 
+def choose_profile():
+    """Výběr osoby, podle které se řídí osobní řady a menu. Volba platí jen v doplňku."""
+    try:
+        profiles = api.profiles()
+    except Exception as e:
+        return report(e, 'Nepodařilo se načíst osoby')
+    if not profiles:
+        return notify('Účet nemá žádné osoby', error=False)
+    index = 0
+    if len(profiles) > 1:
+        ids = [p['id'] for p in profiles]
+        current = api.store.get('profile_id')
+        index = xbmcgui.Dialog().select('Kdo se dívá?', [p['name'] for p in profiles],
+                                        preselect=ids.index(current) if current in ids else -1)
+    if index >= 0:
+        api.set_profile(profiles[index])
+
+
 def do_login():
     xbmcgui.Dialog().ok('KVIFF.TV', 'Sledování vyžaduje předplatné KVIFF.TV. Na další obrazovce se zobrazí kód '
                                     'a QR kód. Otevřete na telefonu nebo počítači kviff.tv/pair, přihlaste se '
@@ -399,6 +394,7 @@ def do_login():
         del win
     if ok:
         notify('Přihlášení proběhlo úspěšně', error=False)
+        choose_profile()
     else:
         api.close_invite(invite)
     return ok

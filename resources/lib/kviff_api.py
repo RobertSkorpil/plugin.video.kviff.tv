@@ -3,10 +3,11 @@
 
 Tento modul nezávisí na Kodi, aby šel testovat i mimo něj.
 """
+import base64
 import json
 import random
-import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
@@ -31,6 +32,30 @@ CAPABILITIES = [
     {'codec': 'h264', 'protocol': 'hls', 'encryption': 'none'},
 ]
 
+# Pole videí a štítků potřebná pro výpis; bez výběru polí jsou odpovědi mnohonásobně větší.
+VIDEO_FIELDS = ('name', 'description', 'year', 'assets.cover', 'created', 'hide', 'seasonNumber', 'episodeNumber',
+                'publishedStatus')
+TAG_FIELDS = ('assets.tag_landscape_cover', 'tagTypeRef')
+SERIES_TAG_TYPE = 'globalTagTypes/1X9nXUOc9XbtobIcFdyA'
+
+# Štítky všech filmů a filmů v předplatném; filmy mimo předplatné vyžadují doplatek.
+FILM_TAG = 'organizations/%s/tags/TEol5NCjOZfk6FRdj9A3' % ORG_ID
+SUBSCRIPTION_TAG = 'organizations/%s/tags/uSsPzg9G1vi7jHlHsYOM' % ORG_ID
+
+MIN_SYNC_DURATION = 10 * 60 * 1000  # kratší videa (trailery, spoty) se do historie neposílají
+
+FILTER_OPS = {
+    '==': 'EQUAL', '!=': 'NOT_EQUAL', '<': 'LESS_THAN', '<=': 'LESS_THAN_OR_EQUAL',
+    '>': 'GREATER_THAN', '>=': 'GREATER_THAN_OR_EQUAL', 'in': 'IN', 'not-in': 'NOT_IN',
+    'array-contains': 'ARRAY_CONTAINS', 'array-contains-any': 'ARRAY_CONTAINS_ANY',
+}
+
+# Řady s bannery opakují videa z ostatních řad.
+SKIP_COMPONENTS = ('BANNER', 'HERO_BANNER', 'BACKGROUND', 'BACKGROUND_BLUR')
+
+# Osobní řady a jejich zdroj v účtu: pole se záznamy a název odkazu v záznamu.
+PERSONAL_ROWS = {'continueToWatch': ('watchPositions', 'videoRef'), 'favourites': ('favorites', 'contentRef')}
+
 INVITE_LIFETIME = 300  # web generuje nový kód po 5 minutách
 
 
@@ -43,6 +68,10 @@ class ApiError(Exception):
 
 class NotLoggedIn(ApiError):
     pass
+
+
+class PaymentRequired(ApiError):
+    """Účet nemá video zaplacené ani v předplatném."""
 
 
 def _short(text, n=600):
@@ -83,6 +112,10 @@ def _ref(path):
     return {'referenceValue': DOC_PREFIX + path}
 
 
+def _where(field, op, value):
+    return {'fieldFilter': {'field': {'fieldPath': field}, 'op': op, 'value': value}}
+
+
 # --------------------------------------------------------------------- API --
 
 class KviffApi(object):
@@ -92,6 +125,7 @@ class KviffApi(object):
     def __init__(self, store, log=None):
         self.store = store
         self.log = log or (lambda msg: None)
+        self._user = None
         self.s = requests.Session()
         self.s.headers.update({'User-Agent': UA, 'Referer': WEB + '/', 'Origin': WEB})
 
@@ -142,7 +176,7 @@ class KviffApi(object):
         return bool(self.store.get('refresh_token')) and self.store.get('anonymous') != 'true'
 
     def logout(self):
-        for k in ('id_token', 'refresh_token', 'expires_at', 'uid', 'anonymous'):
+        for k in ('id_token', 'refresh_token', 'expires_at', 'uid', 'anonymous', 'profile_id', 'profile_name', 'profile_kids'):
             self.store.set(k, '')
 
     def id_token(self, required=True):
@@ -184,6 +218,82 @@ class KviffApi(object):
                          json={'token': token, 'returnSecureToken': True, 'tenantId': self.tenant_id()})
         self._save_auth(data)
         self.store.set('anonymous', 'false')
+
+    # ---- účet: osoby, historie a oblíbené
+    def _user_path(self):
+        payload = self.id_token().split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+        return '/users/' + claims['tivioUserId']
+
+    def _account(self):
+        """Data přihlášeného účtu; načtou se jednou za běh doplňku."""
+        if self._user is None:
+            fields = ['profiles', 'watchPositions', 'watchHistory', 'favorites']
+            self._user = fs_doc(self._req('GET', FIRESTORE + self._user_path(), 'Načtení účtu',
+                                          params={'key': API_KEY, 'mask.fieldPaths': fields},
+                                          headers={'Authorization': 'Bearer ' + self.id_token()}))
+        return self._user
+
+    def profiles(self):
+        """Osoby přihlášeného účtu jako seznam {'id', 'name', 'kids'}."""
+        return [{'id': p['id'], 'name': p.get('name') or '',
+                 'kids': bool(((p.get('survey') or {}).get('age') or {}).get('kidsOnly'))}
+                for p in self._account().get('profiles') or []]
+
+    def _personal_paths(self, row_type):
+        field, ref = PERSONAL_ROWS[row_type]
+        profile_id = self.store.get('profile_id')
+        paths = [x[ref] for x in self._account().get(field) or []
+                 if not profile_id or x.get('profileId') == profile_id]
+        return list(dict.fromkeys(paths))
+
+    def watch_history(self):
+        """Historie zvolené osoby: {cesta videa: {'position', 'duration', 'watched'}}, časy v sekundách."""
+        profile_id = self.store.get('profile_id')
+        if not profile_id or not self.is_logged_in():
+            return {}
+        history = {}
+        for x in self._account().get('watchHistory') or []:
+            position, duration = x.get('position') or 0, x.get('videoDuration') or 0
+            if x.get('profileId') == profile_id and duration:
+                # stejné pravidlo pro zhlédnuté video jako na webu
+                watched = duration - position <= min(max(duration * 0.05, 10000), 300000)
+                history[x['videoRef']] = {'position': position / 1000.0, 'duration': duration / 1000.0,
+                                          'watched': watched}
+        return history
+
+    def watch_payload(self, video_id):
+        """Neměnná část záznamu do historie, nebo None pro krátká videa, která se neposílají."""
+        path = 'videos/' + video_id
+        video = fs_doc(self._req('GET', '%s/%s' % (FIRESTORE, path), 'Údaje o videu',
+                                 params={'key': API_KEY, 'mask.fieldPaths': ['profiles', 'tags', 'episodeNumber',
+                                                                             'seasonNumber']}))
+        duration = next((p['duration'] for p in (video.get('profiles') or {}).values() if p.get('duration')), 0)
+        if duration < MIN_SYNC_DURATION:
+            return None
+        payload = {'videoPath': path, 'videoDuration': int(duration)}
+        if video.get('episodeNumber'):
+            payload['episodeNumber'] = video['episodeNumber']
+            if video.get('seasonNumber'):
+                payload['seasonNumber'] = video['seasonNumber']
+            tags = self._documents(video.get('tags') or [])
+            series = next((t for t, doc in tags.items() if doc.get('tagTypeRef') == SERIES_TAG_TYPE), None)
+            if series:
+                payload['tagPath'] = series
+        return payload
+
+    def save_position(self, payload, position, profile_id):
+        """Uloží pozici (v milisekundách) do historie osoby; dokoukané video server vyřadí z rozkoukaných."""
+        self.call('addWatchPosition', dict(payload, position=min(position, payload['videoDuration']),
+                                           profileId=profile_id))
+
+    def set_profile(self, profile):
+        self.store.set('profile_id', profile['id'])
+        self.store.set('profile_name', profile['name'])
+        self.store.set('profile_kids', 'true' if profile['kids'] else 'false')
+
+    def is_kids_profile(self):
+        return self.store.get('profile_kids') == 'true'
 
     # ---- párování TV kódem (kviff.tv/pair)
     def create_invite(self):
@@ -243,71 +353,146 @@ class KviffApi(object):
         return res.get('result') if isinstance(res, dict) else res
 
     def get_source(self, video_id):
-        return self.call('getSourceUrl', {
-            'id': video_id,
-            'documentType': 'video',
-            'capabilities': CAPABILITIES,
-        })
-
-    # ---- katalog z veřejných stránek kviff.tv
-    def page(self, path):
         try:
-            r = self.s.get(WEB + path, timeout=20)
-        except requests.RequestException as e:
-            raise ApiError('Stránka %s: síťová chyba (%s)' % (path, e))
-        if not r.ok:
-            raise ApiError('Stránka %s: HTTP %s' % (path, r.status_code), r.status_code)
-        m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.S)
-        if not m:
-            raise ApiError('Stránka %s nemá očekávaný formát' % path)
-        props = json.loads(m.group(1)).get('props', {}).get('pageProps', {})
-        return props.get('serverProps', props)
-
-    def videos_info(self, video_ids, fields=('description', 'year')):
-        """Vybraná pole videí podle ID jedním dotazem (bez přihlášení). Při chybě vrací prázdný dict."""
-        if not video_ids:
-            return {}
-        try:
-            rows = self._req('POST', FIRESTORE + ':batchGet', 'Údaje o videích', params={'key': API_KEY},
-                             json={'documents': [DOC_PREFIX + 'videos/' + vid for vid in video_ids],
-                                   'mask': {'fieldPaths': list(fields)}})
+            return self.call('getSourceUrl', {
+                'id': video_id,
+                'documentType': 'video',
+                'capabilities': CAPABILITIES,
+            })
         except ApiError as e:
-            self.log('Načtení údajů o videích selhalo: %s' % e)
+            error = e.body.get('error') if isinstance(e.body, dict) else None
+            if isinstance(error, dict) and (error.get('details') or {}).get('reason') == 'MONETIZATION':
+                raise PaymentRequired('Video není zaplacené', e.status, e.body)
+            raise
+
+    # ---- filmy s doplatkem
+    def extra_paid(self):
+        """Filmy mimo předplatné: {cesta videa: True, pokud je má účet zaplacené}."""
+        with ThreadPoolExecutor(2) as pool:
+            films, subscription = pool.map(self._tag_paths, (FILM_TAG, SUBSCRIPTION_TAG))
+        purchased = self._purchased() if self.is_logged_in() else set()
+        return {path: path in purchased for path in films - subscription}
+
+    def _tag_paths(self, tag_path):
+        docs = self._query('Seznam filmů', 'videos', self._tag_where(tag_path), fields=('__name__',))
+        return {fs_doc(d)['_path'] for d in docs}
+
+    def _purchased(self):
+        paid = {'arrayValue': {'values': [{'stringValue': 'PAID'}, {'stringValue': 'CANCELLING'}]}}
+        docs = self._query('Nákupy', 'purchases', [_where('status', 'IN', paid)], fields=('videoRef', 'expired'),
+                           parent=self._user_path(), headers={'Authorization': 'Bearer ' + self.id_token()})
+        now = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())
+        return {p['videoRef'] for p in map(fs_doc, docs)
+                if p.get('videoRef') and (not p.get('expired') or p['expired'] > now)}
+
+    # ---- katalog (Firestore, bez přihlášení)
+    def menu(self):
+        """Obrazovky hlavního menu jako seznam {'id', 'path', 'name', 'kids', 'adults'}."""
+        docs = self._req('GET', '%s/organizations/%s/applications' % (FIRESTORE, ORG_ID), 'Načtení menu',
+                         params={'key': API_KEY}).get('documents', [])
+        # seznam pro web a pro ostatní aplikace se liší, dočasné obrazovky bývají jen v jednom z nich
+        apps = sorted(map(fs_doc, docs), key=lambda a: a.get('type') != 'TIVIO_PRO')
+        screens = {}
+        for app in apps:
+            for s in sorted(app.get('applicationScreens') or [], key=lambda s: s.get('order') or 0):
+                if s.get('isHiddenFromMenu') or not s.get('screenRef'):
+                    continue
+                screen_id = s['screenRef'].rsplit('/', 1)[-1]
+                show = s.get('showForUserProfileType') or {}
+                screens.setdefault(screen_id, {'id': screen_id, 'path': s.get('path'), 'name': s.get('name'),
+                                               'kids': show.get('kids', True), 'adults': show.get('adults', True)})
+        return list(screens.values())
+
+    def screen_rows(self, screen_id):
+        """Řady obrazovky podle pořadí. Vynechává bannery a bez přihlášení i osobní řady."""
+        where = [_where('screenRef', 'EQUAL', _ref('organizations/%s/screens/%s' % (ORG_ID, screen_id)))]
+        rows = [fs_doc(d) for d in self._query('Řady obrazovky', 'rows', where,
+                                               parent='/organizations/' + ORG_ID)]
+        types = ('custom', 'filter', 'topWatched')
+        if self.is_logged_in():
+            types += tuple(PERSONAL_ROWS)
+        rows = [r for r in rows if r.get('type') in types
+                and r.get('itemComponent') not in SKIP_COMPONENTS]
+        return sorted(rows, key=lambda r: r.get('order') or 0)
+
+    def row_items(self, row_id):
+        """Videa a štítky jedné řady."""
+        doc = self._req('GET', '%s/organizations/%s/rows/%s' % (FIRESTORE, ORG_ID, row_id), 'Načtení řady',
+                        params={'key': API_KEY})
+        row = fs_doc(doc)
+        if row.get('type') == 'filter':
+            # hodnoty podmínek se předávají v původním tvaru, protože nesou typ
+            conditions = doc['fields']['filter']['mapValue']['fields']['where']['arrayValue'].get('values', [])
+            where = []
+            for c in conditions:
+                f = c['mapValue']['fields']
+                where.append(_where(f['fieldPath']['stringValue'], FILTER_OPS[f['opStr']['stringValue']], f['value']))
+            return self._videos(where, row['filter'].get('orderBy'))
+        personal = row.get('type') in PERSONAL_ROWS
+        if personal:
+            paths = self._personal_paths(row['type'])
+        elif row.get('type') == 'topWatched':
+            data = {'organizationId': ORG_ID, 'rowId': row['rowId'], 'offset': 0, 'limit': 50,
+                    'organizationLanguage': 'cs'}
+            paths = [t['path'].lstrip('/') for t in self.call('getTilesInRow', data, auth=False)['items']]
+        else:
+            paths = [i['itemRef'] for i in row.get('customItems') or [] if i.get('itemRef')]
+        docs = self._documents(paths)
+        if personal:
+            # v účtu bývají i trailery, které nejsou v katalogu
+            docs = {p: d for p, d in docs.items()
+                    if not p.startswith('videos/') or d.get('publishedStatus') == 'PUBLISHED'}
+        return [docs[p] for p in paths if p in docs and not docs[p].get('hide')]
+
+    def tag_videos(self, tag_path):
+        """Publikovaná videa štítku od nejnovějších, díly seriálů podle série a dílu."""
+        videos = self._videos(self._tag_where(tag_path))
+        videos.sort(key=lambda v: v.get('created') or '', reverse=True)
+        if videos and all(v.get('episodeNumber') for v in videos):
+            videos.sort(key=lambda v: (v.get('seasonNumber') or 0, v['episodeNumber']))
+        return videos
+
+    @staticmethod
+    def _tag_where(tag_path):
+        return [
+            _where('organizationRef', 'EQUAL', _ref('organizations/' + ORG_ID)),
+            _where('publishedStatus', 'EQUAL', {'stringValue': 'PUBLISHED'}),
+            _where('tags', 'ARRAY_CONTAINS', _ref(tag_path)),
+        ]
+
+    def _videos(self, where, order_by=None):
+        docs = self._query('Seznam videí', 'videos', where, order_by, VIDEO_FIELDS)
+        return [v for v in map(fs_doc, docs) if not v.get('hide')]
+
+    def _query(self, what, collection, where, order_by=None, fields=None, parent='', headers=None):
+        q = {'from': [{'collectionId': collection}],
+             'where': {'compositeFilter': {'op': 'AND', 'filters': where}}}
+        if order_by:
+            q['orderBy'] = [{'field': {'fieldPath': order_by['fieldPath']},
+                             'direction': 'DESCENDING' if order_by.get('directionStr') == 'desc' else 'ASCENDING'}]
+        if fields:
+            q['select'] = {'fields': [{'fieldPath': f} for f in fields]}
+        rows = self._req('POST', FIRESTORE + parent + ':runQuery', what, params={'key': API_KEY},
+                         json={'structuredQuery': q}, headers=headers)
+        return [r['document'] for r in rows if 'document' in r]
+
+    def _documents(self, paths):
+        """Dokumenty podle cest. Nepřístupné a neexistující ve výsledku chybí."""
+        if not paths:
             return {}
-        docs = (fs_doc(r['found']) for r in rows if 'found' in r)
-        return {d['_path'].rsplit('/', 1)[-1]: d for d in docs}
-
-    def tag_videos(self, tag_id, limit=300):
-        """Všechna publikovaná videa daného štítku (vyžaduje přihlášení). Při chybě vrací None."""
         try:
-            tok = self.id_token(required=False)
-        except ApiError:
-            tok = None
-        headers = {'Authorization': 'Bearer ' + tok} if tok else {}
-        # štítky bývají uložené buď pod organizací, nebo globálně
-        for tag_path in ('organizations/%s/tags/%s' % (ORG_ID, tag_id), 'tags/' + tag_id):
-            res = self._tag_query(tag_path, headers, limit)
-            if res:
-                return res
-        return None
-
-    def _tag_query(self, tag_path, headers, limit):
-        try:
-            q = {'structuredQuery': {
-                'from': [{'collectionId': 'videos'}],
-                'where': {'compositeFilter': {'op': 'AND', 'filters': [
-                    {'fieldFilter': {'field': {'fieldPath': 'organizationRef'}, 'op': 'EQUAL',
-                                     'value': _ref('organizations/' + ORG_ID)}},
-                    {'fieldFilter': {'field': {'fieldPath': 'tags'}, 'op': 'ARRAY_CONTAINS',
-                                     'value': _ref(tag_path)}},
-                    {'fieldFilter': {'field': {'fieldPath': 'publishedStatus'}, 'op': 'EQUAL',
-                                     'value': {'stringValue': 'PUBLISHED'}}},
-                ]}},
-                'limit': limit,
-            }}
-            rows = self._req('POST', FIRESTORE + ':runQuery', 'Seznam videí štítku',
-                             params={'key': API_KEY}, json=q, headers=headers)
-            return [fs_doc(r['document']) for r in rows if 'document' in r]
-        except Exception as e:  # záložní cesta je výpis z webu
-            self.log('Firestore dotaz na štítek selhal: %s' % e)
-            return None
+            rows = self._req('POST', FIRESTORE + ':batchGet', 'Načtení položek', params={'key': API_KEY},
+                             json={'documents': [DOC_PREFIX + p for p in paths],
+                                   'mask': {'fieldPaths': list(VIDEO_FIELDS + TAG_FIELDS)}})
+        except ApiError as e:
+            if e.status != 403:
+                raise
+            if len(paths) == 1:
+                self.log('Nepřístupná položka: %s' % paths[0])
+                return {}
+            # jediná nepřístupná položka zablokuje celý dotaz, proto se dělí na poloviny
+            half = len(paths) // 2
+            res = self._documents(paths[:half])
+            res.update(self._documents(paths[half:]))
+            return res
+        return {d['_path']: d for d in (fs_doc(r['found']) for r in rows if 'found' in r)}
